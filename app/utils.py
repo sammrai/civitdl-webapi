@@ -13,9 +13,10 @@ from contextlib import contextmanager
 from typing import Callable, List, Dict, Any, Optional
 from fastapi import HTTPException
 
+from app import civarchive
 from app.models import ModelInfo, ModelType
 from app.sorter import sort_model
-from helpers.core.utils import APIException
+from helpers.core.utils import APIException, CustomException
 from helpers.sourcemanager import SourceManager
 
 from civitdl.args.argparser import get_args
@@ -595,6 +596,57 @@ def _download_model_file(
         downloaded = False
 
 
+def _fetch_model_file(
+    source_strings, root_dir, args, session: "_CivitaiSession",
+    metadata: Dict[str, Any], model_dir: str
+) -> None:
+    """`_download_model_file`, or civarchive's mirrors when Civitai cannot serve it.
+
+    Metadata from civarchive means Civitai did not answer at all, so civitdl is
+    not run; if civarchive fails too, Civitai's own error is raised, as before.
+    Otherwise civarchive is asked only when civitdl left no model file -- not
+    when the files were LoRAs, which civarchive mirrors just the same.
+    """
+    civitai_error = metadata.get("civitai_error")
+    if civitai_error is None:
+        try:
+            _download_model_file(source_strings, root_dir, args, session, metadata, model_dir)
+        except Exception as e:
+            civitai_error = e
+        found = os.path.isdir(model_dir) and any(
+            MODEL_FILE_PATTERN.match(name) for name in os.listdir(model_dir))
+        if found or session.loras or not civarchive.CIVARCHIVE_FALLBACK:
+            if civitai_error:
+                raise civitai_error
+            return
+
+    try:
+        if metadata.get("source") != civarchive.SOURCE:
+            print(f"Civitai did not deliver model {metadata['model_id']} version "
+                  f"{metadata['version_id']}; trying civarchive.")
+            metadata = civarchive.fetch_metadata(
+                int(metadata["model_id"]), int(metadata["version_id"]), CIVITAI_TIMEOUT)
+        is_checkpoint = metadata["model_dict"].get("type", "").lower() == "checkpoint"
+        reasons = []
+        for file in [_primary_file(metadata)] + _checkpoint_alternatives(metadata):
+            try:
+                path = civarchive.download_model(metadata, file, model_dir, CIVITAI_TIMEOUT)
+            except civarchive.CivarchiveUnavailable as why:
+                reasons.append(str(why))
+                continue
+            if not (is_checkpoint and _is_lora(path)):
+                return
+            os.remove(path)
+            session.loras += (os.path.basename(path),)
+        if reasons:
+            raise civarchive.CivarchiveUnavailable("; ".join(reasons))
+    except civarchive.CivarchiveUnavailable as why:
+        print(f"civarchive could not serve it either: {why}")
+        if civitai_error:
+            _discard_partial_download(model_dir)
+            raise civitai_error
+
+
 def _reject_unsupported_file(metadata: Dict[str, Any]) -> None:
     """Refuse a version whose file this library cannot hold, before fetching it.
 
@@ -621,12 +673,32 @@ def _reject_unsupported_file(metadata: Dict[str, Any]) -> None:
 
 def get_model_file_size(model_id: int, version_id: Optional[int] = None) -> int:
     """Get expected file size in bytes from Civitai API metadata."""
+    return _primary_file_size(_get_metadata(model_id, version_id))
+
+
+def _get_metadata(model_id: int, version_id: Optional[int] = None) -> Dict[str, Any]:
+    """Civitai's metadata for the version, or civarchive's when Civitai has none.
+
+    Civitai answers 404 for a model it took down, and nothing usable while it
+    is down or rate limiting us. Civitai's error rides along with civarchive's
+    metadata, to be raised if civarchive cannot deliver the file either.
+    """
     if version_id:
         model_id_str = f"civitai.com/models/{model_id}?modelVersionId={version_id}"
     else:
         model_id_str = str(model_id)
 
-    return _primary_file_size(get_safe_metadata(model_id_str))
+    try:
+        return get_safe_metadata(model_id_str)
+    except (CustomException, requests.RequestException) as error:
+        if not civarchive.CIVARCHIVE_FALLBACK:
+            raise
+        try:
+            metadata = civarchive.fetch_metadata(model_id, version_id, CIVITAI_TIMEOUT)
+        except civarchive.CivarchiveUnavailable:
+            raise error
+        print(f"Civitai failed for {model_id_str} ({error}); using civarchive's metadata.")
+        return {**metadata, "civitai_error": error}
 
 
 def check_disk_space(model_id: int, version_id: Optional[int] = None) -> None:
@@ -940,7 +1012,7 @@ def _civitdl(
         model_id_str = str(model_id)
 
     try:
-        metadata = get_safe_metadata(model_id_str)
+        metadata = _get_metadata(model_id, version_id)
         _reject_unsupported_file(metadata)
         model_type = metadata.get("model_dict", {}).get("type", "").lower()
         output_dir = MODEL_TYPE_TO_FOLDER.get(model_type)
@@ -971,7 +1043,7 @@ def _civitdl(
             # while this one waited for the lock.
             model_dir = _model_dir(metadata, output_dir or MODEL_ROOT_PATH)
             if not _usable_model_files(resolved_model_id, resolved_version_id):
-                _download_model_file(
+                _fetch_model_file(
                     source_strings, root_dir, args, session, metadata, model_dir)
                 print(f"Model {model_id_str} has been successfully downloaded to {output_dir}.")
 
@@ -1023,7 +1095,7 @@ def _civitdl_async_worker(
             else:
                 model_id_str = str(model_id)
 
-            metadata = get_safe_metadata(model_id_str)
+            metadata = _get_metadata(model_id, version_id)
             model_type = metadata.get("model_dict", {}).get("type", "").lower()
             output_dir = MODEL_TYPE_TO_FOLDER.get(model_type)
 
@@ -1051,7 +1123,7 @@ def _civitdl_async_worker(
 
                 model_dir = _model_dir(metadata, output_dir or MODEL_ROOT_PATH)
                 try:
-                    _download_model_file(
+                    _fetch_model_file(
                         source_strings, root_dir, args, session, metadata, model_dir)
                 finally:
                     # No find_model_files() guard here: it walks the whole
@@ -1089,7 +1161,7 @@ def _civitdl_async_worker(
         else:
             model_id_str = str(model_id)
 
-        metadata = get_safe_metadata(model_id_str)
+        metadata = _get_metadata(model_id, version_id)
         model_dict = metadata.get("model_dict", {})
         model_type = model_dict.get("type", "").lower()
         output_dir = MODEL_TYPE_TO_FOLDER.get(model_type, MODEL_ROOT_PATH)
